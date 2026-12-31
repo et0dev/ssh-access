@@ -18,7 +18,9 @@ Run `access` on the workstation with the security key. Choose the command by **w
 
 ## Install
 
-Use Python 3.9 or later and an OpenSSH client with `ssh-keygen` and FIDO2 support. The security key must support resident `ed25519-sk` credentials and user verification. No Python packages are required.
+Use Python 3.9 or later, OpenSSH with `ssh-keygen` and FIDO2 support, and a security key with resident credentials and user verification. No Python packages are required.
+
+`access` detects Ed25519-SK or P-384-SK from each signer's public key. Temporary keys default to Ed25519 for compatibility. To select P-384 or a hybrid ML-DSA key, see [Choose key algorithms](SETUP.md#choose-key-algorithms).
 
 If you already have a checkout, [run from source](#run-from-source). For a user install, open a terminal in your Downloads directory and use Git to build a flat ZIP. Skip this step if you already have the packaged `ssh-access.zip`.
 
@@ -31,12 +33,12 @@ GitHub’s **Download ZIP** includes a parent folder. Extract it first and [run 
 
 ### Windows Command Prompt
 
-Check the Python launcher and OpenSSH client first. Look for `sk-ssh-ed25519@openssh.com` in the output.
+Check the Python launcher and OpenSSH client first. Look for your signer's key type in the output.
 
 ```cmd
 py -3 --version
 ssh -V
-ssh -Q key | findstr sk-ssh-ed25519
+ssh -Q key | findstr "sk-ssh-ed25519 sk-ecdsa-sha2-nistp384"
 ```
 
 Run in **CMD** as your normal user. The PowerShell command adds the install directory to your [user PATH](https://learn.microsoft.com/en-us/powershell/module/microsoft.powershell.core/about/about_environment_variables?view=powershell-5.1). The `set` command updates the current prompt.
@@ -55,12 +57,12 @@ To update, repeat the `tar` command with the new ZIP. Run `access status` to che
 
 ### Ubuntu
 
-Check that SSH lists `sk-ssh-ed25519@openssh.com` and that `findmnt` reports `tmpfs` for your runtime directory.
+Check that SSH lists your signer's key type and that `findmnt` reports `tmpfs` for your runtime directory.
 
 ```sh
 python3 --version
 ssh -V
-ssh -Q key | grep sk-ssh-ed25519
+ssh -Q key | grep -E 'sk-ssh-ed25519|sk-ecdsa-sha2-nistp384'
 findmnt -n -o FSTYPE -T "${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"
 ```
 

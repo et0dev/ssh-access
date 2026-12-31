@@ -1,7 +1,6 @@
 """Independent short-lived OpenSSH identities on the workstation."""
 
 import base64
-import hashlib
 import os
 import secrets
 import subprocess
@@ -10,6 +9,8 @@ import tempfile
 import time
 from contextlib import contextmanager
 from pathlib import Path
+
+import window
 
 # Both local unlocks and remote grants use the same handle and principal.
 SIGNERS = {
@@ -28,7 +29,7 @@ def directory(tier):
     return Path(os.getenv("XDG_RUNTIME_DIR", f"/run/user/{os.getuid()}")) / name
 
 
-def config(tier, patterns, keys):
+def config(tier, patterns, keys, key_type):
     def quote(path):
         value = path.absolute().as_posix()
         if any(c in value for c in ('"', "\n", "\r", "$")):
@@ -45,7 +46,7 @@ def config(tier, patterns, keys):
         # sibling -cert.pub from IdentityFile to retain the private key path.
         options = f"""IdentityFile {quote(root / "key")}
     IdentityAgent none
-    PubkeyAcceptedAlgorithms ssh-ed25519-cert-v01@openssh.com
+    PubkeyAcceptedAlgorithms {key_type.certificate}
     PreferredAuthentications publickey"""
     print(f"""Host {" ".join(patterns)}
     {options}
@@ -53,6 +54,21 @@ def config(tier, patterns, keys):
     AddKeysToAgent no
     ForwardAgent no
     ControlPath none""")
+
+
+def fingerprint(public):
+    # Let OpenSSH validate the full key (including the inner type and curve)
+    # before prompting for a hardware signature or publishing a trust entry.
+    result = subprocess.run(
+        ["ssh-keygen", "-l", "-E", "sha256", "-f", "-"],
+        input=public + b"\n",
+        stdout=subprocess.PIPE,
+        check=False,
+    )
+    fields = result.stdout.split()
+    if result.returncode or len(fields) < 2 or not fields[1].startswith(b"SHA256:"):
+        raise ValueError("invalid public key or unsupported algorithm in ssh-keygen")
+    return fields[1]
 
 
 def signer_public(keys, tier):
@@ -63,18 +79,15 @@ def signer_public(keys, tier):
         raise ValueError(f"invalid public key in {pub}")
     kind, encoded = fields[:2]
     blob = base64.b64decode(encoded, validate=True)
-    algorithm = b"sk-ssh-ed25519@openssh.com"
-    application = f"ssh:access-{handle}".encode()
-    prefix = len(algorithm).to_bytes(4, "big") + algorithm + (32).to_bytes(4, "big")
-    if (
-        kind != algorithm
-        or not blob.startswith(prefix)
-        or blob[len(prefix) + 32 :] != len(application).to_bytes(4, "big") + application
-    ):
-        raise ValueError(f"expected an {application.decode()} security key in {pub}")
+    if kind not in (b"sk-ssh-ed25519@openssh.com", b"sk-ecdsa-sha2-nistp384@openssh.com"):
+        raise ValueError(f"expected an ed25519-sk or ecdsa384-sk security key in {pub}")
     public = kind + b" " + encoded
-    fingerprint = b"SHA256:" + base64.b64encode(hashlib.sha256(blob).digest()).rstrip(b"=")
-    return public.decode("ascii"), fingerprint
+    digest = fingerprint(public)
+    # Both FIDO formats end in an SSH string containing the application.
+    application = f"ssh:access-{handle}".encode()
+    if not blob.endswith(len(application).to_bytes(4, "big") + application):
+        raise ValueError(f"expected an {application.decode()} security key in {pub}")
+    return public.decode("ascii"), digest
 
 
 def trust(keys, tier):
@@ -156,10 +169,10 @@ def expire(root, token):
         time.sleep(max(0, min(15, state[1] - time.time())))
 
 
-def unlock(keys, tier, duration, sign):
+def unlock(keys, tier, duration, key_type, sign):
     root = directory(tier)
     handle, principal = SIGNERS[tier]
-    _, fingerprint = signer_public(keys, tier)
+    _, expected_ca = signer_public(keys, tier)
     if os.name != "nt":
         os.umask(0o077)
         fs = subprocess.check_output(["findmnt", "-n", "-o", "FSTYPE", "-T", root.parent])
@@ -172,16 +185,15 @@ def unlock(keys, tier, duration, sign):
     try:
         with tempfile.TemporaryDirectory(dir=root) as tmp:
             key = Path(tmp) / "key"
-            subprocess.run(
-                ["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-C", "", "-f", key], check=True
-            )
+            window.generate(key, key_type)
             expires = int(time.time()) + duration
             cert = sign(
                 key.with_suffix(".pub").read_bytes(),
                 keys / handle,
                 principal,
                 expires,
-                expected_ca=fingerprint,
+                key_type,
+                expected_ca=expected_ca,
             )
             signed = Path(tmp) / "key-cert.pub"
             signed.write_bytes(cert + b"\n")

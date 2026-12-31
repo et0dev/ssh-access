@@ -13,6 +13,7 @@ import time
 from pathlib import Path
 
 import login
+import window
 
 DEFAULTS = {"lab": "24h", "prod": "1h"}
 LOCAL_DEFAULTS = {"login": "8h", **DEFAULTS}
@@ -31,7 +32,7 @@ def alias(value):
     return value
 
 
-def ssh_config(tier, patterns):
+def ssh_config(tier, patterns, key_type):
     root = f"/run/user/%i/ssh-cert-{tier}"
     unit = f"ssh-cert-{tier}.service"
     # The proxy can outlive the SSH command under ControlPersist. Redirect its
@@ -40,7 +41,7 @@ def ssh_config(tier, patterns):
     IdentityAgent {root}/agent
     IdentityFile {root}/key-cert.pub
     IdentitiesOnly yes
-    PubkeyAcceptedAlgorithms ssh-ed25519-cert-v01@openssh.com
+    PubkeyAcceptedAlgorithms {key_type.certificate}
     PreferredAuthentications publickey
     ForwardAgent no
     ControlMaster auto
@@ -49,22 +50,20 @@ def ssh_config(tier, patterns):
     ProxyCommand systemd-run --user --quiet --collect --pipe -p BindsTo={unit} -p After={unit} /usr/bin/nc -- %h %p 2>/dev/null""")
 
 
-def sign(public, ca, principal, expires, *, expected_ca=None, destination="this workstation"):
-    # Only sign one plain Ed25519 key. Never pass remote lines or options through.
-    if not public.endswith(b"\n") or len(public.split()) != 2:
+def sign(public, ca, principal, expires, key_type, *, expected_ca, destination="this workstation"):
+    # Only sign one plain key of the requested type. Never pass remote lines or options through.
+    if not public.endswith(b"\n") or len(public.splitlines()) != 1 or len(public.split()) != 2:
         raise ValueError("unexpected output from the development host")
     kind, encoded = public.split()
-    blob = base64.b64decode(encoded, validate=True)
-    if (
-        kind != b"ssh-ed25519"
-        or len(blob) != 51
-        or not blob.startswith(b"\0\0\0\x0bssh-ed25519\0\0\0\x20")
-    ):
-        raise ValueError("expected a fresh Ed25519 public key")
+    if kind != key_type.public.encode():
+        raise ValueError(f"expected a fresh {key_type.public} public key")
+    base64.b64decode(encoded, validate=True)
+    public = kind + b" " + encoded
+    expected_key = login.fingerprint(public)
 
     with tempfile.TemporaryDirectory() as folder:
         key = Path(folder) / "key.pub"
-        key.write_bytes(kind + b" " + encoded + b"\n")
+        key.write_bytes(public + b"\n")
         serial = str(secrets.randbits(63))
         until = time.strftime("%Y%m%d%H%M%SZ", time.gmtime(expires))
         display = time.strftime("%Y-%m-%d %H:%M:%S UTC", time.gmtime(expires))
@@ -90,13 +89,19 @@ def sign(public, ca, principal, expires, *, expected_ca=None, destination="this 
             check=True,
         )
         cert = Path(folder) / "key-cert.pub"
-        details = subprocess.check_output(["ssh-keygen", "-Lf", cert])
-        if b"Signing CA: ED25519-SK " not in details:
-            raise ValueError("use an ed25519-sk signing key")
-        if expected_ca and b"Signing CA: ED25519-SK " + expected_ca not in details:
+        details = subprocess.check_output(["ssh-keygen", "-E", "sha256", "-Lf", cert])
+        fingerprints = {}
+        for line in details.splitlines():
+            label, _, value = line.strip().partition(b": ")
+            fields = value.split()
+            if label in (b"Signing CA", b"Public key") and len(fields) >= 2:
+                fingerprints[label] = fields[1]
+        if fingerprints.get(b"Signing CA") != expected_ca:
             raise ValueError("signing handle does not match its public key")
+        if fingerprints.get(b"Public key") != expected_key:
+            raise ValueError("certificate does not match the temporary key")
         line = cert.read_bytes().strip()
-        # OpenSSH PROTOCOL.u2f: an SK-Ed25519 signature ends in flags + uint32 counter.
+        # Both supported FIDO signatures end in flags + uint32 counter (PROTOCOL.u2f).
         flags = base64.b64decode(line.split()[1], validate=True)[-5]
         if flags & 0x05 != 0x05:
             raise ValueError("signature lacks user presence or verification (verify-required)")
@@ -105,18 +110,19 @@ def sign(public, ca, principal, expires, *, expected_ca=None, destination="this 
 
 def remote(args):
     # Send the matching helper over stdin. The remote shell sees only a fixed
-    # bootstrap, a command, a tier and integers. No workstation agent forwarding.
+    # bootstrap, allowlisted arguments and integers. No workstation agent forwarding.
     helper = Path(__file__).resolve().with_name("window.py").read_bytes()
     command = f"python3 -c 'import sys; exec(sys.stdin.buffer.read({len(helper)}))' {args.command}"
     if args.command != "status":
         command += f" {args.tier}"
     if args.command == "grant":
         expires = int(time.time()) + args.duration
-        command += f" {expires}"
+        command += f" {expires} {args.temp_key_type}"
         handle, principal = login.SIGNERS[args.tier]
         ca = args.keys / handle
         if not ca.is_file():
             raise ValueError(f"missing signing handle {ca}")
+        _, expected_ca = login.signer_public(args.keys, args.tier)
 
     with subprocess.Popen(
         ["ssh", "-T", "-a", "-S", "none", "-o", "ClearAllForwardings=yes", args.host, command],
@@ -127,10 +133,19 @@ def remote(args):
             ssh.stdin.write(helper)
             ssh.stdin.flush()
             if args.command == "grant":
-                public = ssh.stdout.readline(256)
+                # Hybrid public keys can exceed 3 KiB. Bound the line before decoding.
+                public = ssh.stdout.readline(8192)
                 if not public:
                     raise RuntimeError("no public key received from the development host")
-                cert = sign(public, ca, principal, expires, destination=args.host)
+                cert = sign(
+                    public,
+                    ca,
+                    principal,
+                    expires,
+                    window.KEY_TYPES[args.temp_key_type],
+                    expected_ca=expected_ca,
+                    destination=args.host,
+                )
                 ssh.stdin.write(cert + b"\n")
             ssh.stdin.close()
             for line in ssh.stdout:
@@ -186,6 +201,12 @@ def main():
     config.add_argument("tier", choices=LOCAL_DEFAULTS)
     config.add_argument("--local", action="store_true", help="generate workstation SSH configuration")
     config.add_argument("patterns", nargs="+", help="target host patterns, e.g. 'lab-*'")
+    for command in (grant, unlock, config):
+        command.add_argument(
+            "--temp-key-type",
+            choices=window.KEY_TYPES,
+            help="temporary key algorithm (default ACCESS_TEMP_KEY_TYPE or ed25519)",
+        )
     for command in (grant, unlock, trust, local_trust, config):
         command.add_argument(
             "--keys",
@@ -194,6 +215,12 @@ def main():
             help="security key handle directory",
         )
     args = parser.parse_args(sys.argv[1:] or ["status"])
+    if args.command in ("unlock", "grant", "config"):
+        # argparse does not validate choices supplied by environment defaults.
+        args.temp_key_type = args.temp_key_type or os.getenv("ACCESS_TEMP_KEY_TYPE", "ed25519")
+        if args.temp_key_type not in window.KEY_TYPES:
+            parser.error("ACCESS_TEMP_KEY_TYPE must be one of " + ", ".join(window.KEY_TYPES))
+        key_type = window.KEY_TYPES[args.temp_key_type]
     if args.command == "unlock":
         # A duration on its own retains the original personal login shorthand.
         if args.tier not in LOCAL_DEFAULTS:
@@ -205,7 +232,7 @@ def main():
                 unlock.error("expected login, lab, prod or a duration like 8h")
             args.tier = "login"
         seconds = args.duration or duration(LOCAL_DEFAULTS[args.tier])
-        return login.unlock(args.keys, args.tier, seconds, sign)
+        return login.unlock(args.keys, args.tier, seconds, key_type, sign)
     if args.command == "lock":
         return login.lock(args.tier)
     if args.command in ("trust-login", "trust-local"):
@@ -219,8 +246,8 @@ def main():
         return
     if args.command == "config":
         if args.tier == "login" or args.local:
-            return login.config(args.tier, args.patterns, args.keys)
-        return ssh_config(args.tier, args.patterns)
+            return login.config(args.tier, args.patterns, args.keys, key_type)
+        return ssh_config(args.tier, args.patterns, key_type)
     if args.command == "grant" and args.duration is None:
         args.duration = duration(DEFAULTS[args.tier])
     return remote(args)
