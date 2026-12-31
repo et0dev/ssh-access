@@ -1,0 +1,241 @@
+#!/usr/bin/env python3
+"""Use a FIDO2 security key to open temporary SSH windows."""
+
+import argparse
+import base64
+import os
+import re
+import secrets
+import subprocess
+import sys
+import tempfile
+import time
+from pathlib import Path
+
+import login
+
+DEFAULTS = {"lab": "24h", "prod": "1h"}
+LOCAL_DEFAULTS = {"login": "8h", **DEFAULTS}
+
+
+def duration(value):
+    match = re.fullmatch(r"([1-9][0-9]*)([smhd])", value)
+    if not match:
+        raise argparse.ArgumentTypeError("use a positive duration like 30m, 4h or 1d")
+    return int(match[1]) * {"s": 1, "m": 60, "h": 3600, "d": 86400}[match[2]]
+
+
+def alias(value):
+    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]*", value):
+        raise argparse.ArgumentTypeError("use an SSH hostname or alias")
+    return value
+
+
+def ssh_config(tier, patterns):
+    root = f"/run/user/%i/ssh-cert-{tier}"
+    unit = f"ssh-cert-{tier}.service"
+    # The proxy can outlive the SSH command under ControlPersist. Redirect its
+    # stderr so callers like Ansible do not wait for the master to go idle.
+    print(f"""Host {" ".join(patterns)}
+    IdentityAgent {root}/agent
+    IdentityFile {root}/key-cert.pub
+    IdentitiesOnly yes
+    PubkeyAcceptedAlgorithms ssh-ed25519-cert-v01@openssh.com
+    PreferredAuthentications publickey
+    ForwardAgent no
+    ControlMaster auto
+    ControlPersist 60
+    ControlPath {root}/%C
+    ProxyCommand systemd-run --user --quiet --collect --pipe -p BindsTo={unit} -p After={unit} /usr/bin/nc -- %h %p 2>/dev/null""")
+
+
+def sign(public, ca, principal, expires, *, expected_ca=None, destination="this workstation"):
+    # Only sign one plain Ed25519 key. Never pass remote lines or options through.
+    if not public.endswith(b"\n") or len(public.split()) != 2:
+        raise ValueError("unexpected output from the development host")
+    kind, encoded = public.split()
+    blob = base64.b64decode(encoded, validate=True)
+    if (
+        kind != b"ssh-ed25519"
+        or len(blob) != 51
+        or not blob.startswith(b"\0\0\0\x0bssh-ed25519\0\0\0\x20")
+    ):
+        raise ValueError("expected a fresh Ed25519 public key")
+
+    with tempfile.TemporaryDirectory() as folder:
+        key = Path(folder) / "key.pub"
+        key.write_bytes(kind + b" " + encoded + b"\n")
+        serial = str(secrets.randbits(63))
+        until = time.strftime("%Y%m%d%H%M%SZ", time.gmtime(expires))
+        display = time.strftime("%Y-%m-%d %H:%M:%S UTC", time.gmtime(expires))
+        print(f"Grant {principal} to {destination} until {display} using {ca}", flush=True)
+        subprocess.run(
+            [
+                "ssh-keygen",
+                "-q",
+                "-s",
+                ca,
+                "-I",
+                f"{principal}-{serial}",
+                "-z",
+                serial,
+                "-n",
+                principal,
+                "-V",
+                f"-30s:{until}",
+                "-O",
+                "no-agent-forwarding",
+                key,
+            ],
+            check=True,
+        )
+        cert = Path(folder) / "key-cert.pub"
+        details = subprocess.check_output(["ssh-keygen", "-Lf", cert])
+        if b"Signing CA: ED25519-SK " not in details:
+            raise ValueError("use an ed25519-sk signing key")
+        if expected_ca and b"Signing CA: ED25519-SK " + expected_ca not in details:
+            raise ValueError("signing handle does not match its public key")
+        line = cert.read_bytes().strip()
+        # OpenSSH PROTOCOL.u2f: an SK-Ed25519 signature ends in flags + uint32 counter.
+        flags = base64.b64decode(line.split()[1], validate=True)[-5]
+        if flags & 0x05 != 0x05:
+            raise ValueError("signature lacks user presence or verification (verify-required)")
+        return line
+
+
+def remote(args):
+    # Send the matching helper over stdin. The remote shell sees only a fixed
+    # bootstrap, a command, a tier and integers. No workstation agent forwarding.
+    helper = Path(__file__).resolve().with_name("window.py").read_bytes()
+    command = f"python3 -c 'import sys; exec(sys.stdin.buffer.read({len(helper)}))' {args.command}"
+    if args.command != "status":
+        command += f" {args.tier}"
+    if args.command == "grant":
+        expires = int(time.time()) + args.duration
+        command += f" {expires}"
+        handle, principal = login.SIGNERS[args.tier]
+        ca = args.keys / handle
+        if not ca.is_file():
+            raise ValueError(f"missing signing handle {ca}")
+
+    with subprocess.Popen(
+        ["ssh", "-T", "-a", "-S", "none", "-o", "ClearAllForwardings=yes", args.host, command],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+    ) as ssh:
+        try:
+            ssh.stdin.write(helper)
+            ssh.stdin.flush()
+            if args.command == "grant":
+                public = ssh.stdout.readline(256)
+                if not public:
+                    raise RuntimeError("no public key received from the development host")
+                cert = sign(public, ca, principal, expires, destination=args.host)
+                ssh.stdin.write(cert + b"\n")
+            ssh.stdin.close()
+            for line in ssh.stdout:
+                sys.stdout.buffer.write(line)
+        except BaseException:
+            ssh.terminate()
+            raise
+        return ssh.wait()
+
+
+def main():
+    parser = argparse.ArgumentParser(
+        description=f"{__doc__} Run access without arguments to show local status.",
+        epilog="Run access on the workstation with your security key. "
+        "Durations are positive integers with s, m, h or d, such as 30m or 1h.",
+    )
+    commands = parser.add_subparsers(dest="command", required=True)
+    unlock = commands.add_parser(
+        "unlock",
+        help="open a local login, lab or prod window",
+        description="Open a window on this workstation. A duration alone selects personal login.",
+        epilog="Try access unlock 8h, access unlock lab 1h or access unlock prod 30m.",
+    )
+    unlock.add_argument("tier", nargs="?", default="login", help="login (default), lab or prod")
+    unlock.add_argument("duration", nargs="?", type=duration, help="default login 8h, lab 24h, prod 1h")
+    lock = commands.add_parser("lock", help="end one local window (default login)")
+    lock.add_argument("tier", nargs="?", choices=LOCAL_DEFAULTS, default="login")
+    trust = commands.add_parser("trust-login", help="print the CA entry for an existing login key")
+    trust.set_defaults(tier="login")
+    local_trust = commands.add_parser("trust-local", help="print a target CA entry for this device")
+    local_trust.add_argument("tier", choices=LOCAL_DEFAULTS)
+    grant = commands.add_parser(
+        "grant",
+        help="open or replace a remote lab or prod window",
+        description="Grant access to the remote SSH account. Replacing a grant disconnects "
+        "its managed sessions.",
+    )
+    grant.add_argument("host", type=alias, help="SSH hostname or alias receiving the window")
+    grant.add_argument("tier", choices=DEFAULTS)
+    grant.add_argument("duration", nargs="?", type=duration, help="default lab 24h, prod 1h")
+    status = commands.add_parser("status", help="show local windows or a single remote host")
+    status.add_argument("host", type=alias, nargs="?", help="show only lab and prod on this SSH host")
+    status.add_argument("--local", action="store_true", help="only check this workstation (default)")
+    close = commands.add_parser("close", help="end a remote window and disconnect managed sessions")
+    close.add_argument("host", type=alias)
+    close.add_argument("tier", choices=DEFAULTS)
+    config = commands.add_parser(
+        "config",
+        help="print an SSH client config block",
+        description="Login settings go on the workstation. Lab and prod settings go on the "
+        "development host unless you specify --local.",
+    )
+    config.add_argument("tier", choices=LOCAL_DEFAULTS)
+    config.add_argument("--local", action="store_true", help="generate workstation SSH configuration")
+    config.add_argument("patterns", nargs="+", help="target host patterns, e.g. 'lab-*'")
+    for command in (grant, unlock, trust, local_trust, config):
+        command.add_argument(
+            "--keys",
+            default=os.getenv("ACCESS_KEYS", "~/.ssh/access/primary"),
+            type=lambda value: Path(value).expanduser(),
+            help="security key handle directory",
+        )
+    args = parser.parse_args(sys.argv[1:] or ["status"])
+    if args.command == "unlock":
+        # A duration on its own retains the original personal login shorthand.
+        if args.tier not in LOCAL_DEFAULTS:
+            if args.duration is not None:
+                unlock.error("expected login, lab or prod before the duration")
+            try:
+                args.duration = duration(args.tier)
+            except argparse.ArgumentTypeError:
+                unlock.error("expected login, lab, prod or a duration like 8h")
+            args.tier = "login"
+        seconds = args.duration or duration(LOCAL_DEFAULTS[args.tier])
+        return login.unlock(args.keys, args.tier, seconds, sign)
+    if args.command == "lock":
+        return login.lock(args.tier)
+    if args.command in ("trust-login", "trust-local"):
+        return login.trust(args.keys, args.tier)
+    if args.command == "status":
+        if args.host is not None and not args.local:
+            print(f"Remote host {args.host}", flush=True)
+            return remote(args)
+        for tier in LOCAL_DEFAULTS:
+            print(login.status(tier))
+        return
+    if args.command == "config":
+        if args.tier == "login" or args.local:
+            return login.config(args.tier, args.patterns, args.keys)
+        return ssh_config(args.tier, args.patterns)
+    if args.command == "grant" and args.duration is None:
+        args.duration = duration(DEFAULTS[args.tier])
+    return remote(args)
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except (
+        OSError,
+        RuntimeError,
+        ValueError,
+        OverflowError,
+        subprocess.CalledProcessError,
+    ) as error:
+        sys.exit(f"access: {error}")
+    except KeyboardInterrupt:
+        sys.exit(130)
