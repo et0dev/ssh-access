@@ -9,6 +9,31 @@
 
 Skip the last two steps if you only need personal login. The examples use `dev` for a development host and `lab-web` for a target. Replace them with your own SSH aliases.
 
+## Choose key algorithms
+
+**Signer.** Each YubiKey or other FIDO2 device signs certificates using its existing `ed25519-sk` or `ecdsa384-sk` credential. Keep each handle and its matching `.pub` file together, including for remote grants. The tool checks the application for the requested role and verifies the signing fingerprint, user presence and user verification.
+
+**Temporary key.** The machine starting the SSH connection generates a new key for each window. Set `ACCESS_TEMP_KEY_TYPE` on the workstation or override it with `--temp-key-type` on `unlock`, `grant` and `config`. The workstation passes the choice to the development host. Unsupported algorithms fail without falling back.
+
+| Value | Temporary key | OpenSSH support |
+|---|---|---|
+| `ed25519` (default) | Ed25519 | Existing installations |
+| `p384` | ECDSA on NIST P-384 | Existing installations with ECDSA |
+| `mldsa44-ed25519` | ML-DSA-44 with Ed25519 | 10.6 or later |
+| `mldsa87-p384` | ML-DSA-87 with P-384 | 10.7 or later |
+
+Check `ssh -Q key` on the workstation and development host. For grants, check that the development host's `ssh-add` and `/usr/bin/ssh-agent` also support the keys. Targets must accept the temporary certificate type and the CA signature. A hybrid temporary key still relies on a classical FIDO signer for certificate issuance.
+
+For example, to try P-384 locally, print the lab block and replace the corresponding block in your workstation SSH config before unlocking.
+
+```sh
+access config --local lab "lab-*" --temp-key-type p384
+access unlock lab 1h --temp-key-type p384
+ssh lab-web hostname
+```
+
+For remote use, apply the output of `access config lab "lab-*" --temp-key-type p384` on the development host and run `access grant dev lab 1h --temp-key-type p384` on the workstation. The generated lab and prod blocks pin the certificate type. Update those blocks whenever you change the temporary algorithm. Changing only the temporary algorithm leaves the CA trust entries intact.
+
 ## Prepare your security key
 
 **Already enrolled?** Keep your existing files. If you have the device but lost the files, [recover the handles](#recover-the-handles). If OpenSSH asks to overwrite a resident credential, answer `n`.
@@ -31,7 +56,17 @@ mkdir -p -m 700 ~/.ssh/access/primary
 cd ~/.ssh/access/primary
 ```
 
-Run these commands on either platform. The first credential handles personal login. The other credentials sign lab and production certificates. The optional file passphrase is separate from the FIDO2 PIN.
+The first credential handles personal login. The other credentials sign lab and production certificates. The optional file passphrase is separate from the FIDO2 PIN.
+
+For P-384, use [OpenSSH 10.7 or later](https://www.openssh.org/txt/release-10.7) with an ES384-capable FIDO provider and device. Check for `sk-ecdsa-sha2-nistp384@openssh.com` in `ssh -Q key`. Use `ecdsa384-sk` specifically. Plain `ecdsa-sk` selects P-256.
+
+```sh
+ssh-keygen -t ecdsa384-sk -O resident -O verify-required -O application=ssh:access-login -C login -f login
+ssh-keygen -t ecdsa384-sk -O resident -O verify-required -O application=ssh:access-ca-lab -C ca-lab -f ca-lab
+ssh-keygen -t ecdsa384-sk -O resident -O verify-required -O application=ssh:access-ca-prod -C ca-prod -f ca-prod
+```
+
+For compatibility with older clients and devices that support `sk-ssh-ed25519@openssh.com`, use these commands instead.
 
 ```sh
 ssh-keygen -t ed25519-sk -O resident -O verify-required -O application=ssh:access-login -C login -f login
@@ -52,6 +87,12 @@ ssh-keygen -lf ca-prod.pub
 Enroll each additional device independently. For a spare, use a separate `spare` directory beside `primary`. Install the public entries for each device on the relevant accounts. Test the spare before storing it offline.
 
 Use `--keys` to select another directory for `unlock`, `grant`, `trust-login`, `trust-local`, or `config login`. For example, run `access trust-login --keys ~/.ssh/access/spare`. To change the default, set `ACCESS_KEYS` to the directory. Regenerate the login configuration if the direct login handle moves.
+
+### Rotate a signer
+
+Keep the original directory and working session. Enroll the replacement in a separate directory. On the same device, keep the role's application unchanged and add a distinct [resident user](https://man.openbsd.org/ssh-keygen.1#user) such as `-O user=rotation2` to the enrollment command. Decline any overwrite prompt.
+
+Add the new trust entries alongside the old ones. For example, use `access trust-local lab --keys ~/.ssh/access/next`, then `access unlock lab 10m --keys ~/.ssh/access/next`. Test a fresh SSH connection and any remote grants. Switch the default directory once all roles work, then retire the old trust entries and credentials.
 
 ### Recover the handles
 
@@ -98,7 +139,7 @@ access unlock 8h
 ssh -o BatchMode=yes -o IdentityAgent=none -v dev hostname
 ```
 
-Look for the server accepting an `ED25519-CERT` key in the verbose output. A successful login with a different key does not verify the certificate.
+Look for the server accepting a `-CERT` key of the selected type in the verbose output. A successful login with a different key does not verify the certificate.
 
 ## Configure target trust
 
@@ -172,7 +213,7 @@ ANSIBLE_SSH_ARGS=-C ansible -i inventory lab-web -m ping
 
 ## Where keys live
 
-- **Workstation.** Each unlock creates an unencrypted temporary Ed25519 key in `ssh-cert-login`, `ssh-cert-local-lab`, or `ssh-cert-local-prod`. The parent is `$XDG_RUNTIME_DIR` on Linux (by default `/run/user/<uid>`) or `%LOCALAPPDATA%` on Windows. Keep those directories private. A background process removes the files at expiry.
+- **Workstation.** Each unlock creates an unencrypted temporary key in `ssh-cert-login`, `ssh-cert-local-lab`, or `ssh-cert-local-prod`. The parent is `$XDG_RUNTIME_DIR` on Linux (by default `/run/user/<uid>`) or `%LOCALAPPDATA%` on Windows. Keep those directories private. A background process removes the files at expiry.
 - **Development account.** The host generates a fresh key on tmpfs and sends its public key to the workstation. The workstation checks the [security key signature](https://github.com/openssh/openssh-portable/blob/master/PROTOCOL.u2f) for presence and verification before returning the certificate. The host loads it into a dedicated agent and removes the private key file. The generated proxies [stop with that agent](https://www.freedesktop.org/software/systemd/man/latest/systemd.unit.html#BindsTo=).
 - **Target.** The server checks the signed expiry at authentication. The signer chooses the duration. CLI defaults do not impose a server limit. Remove other standing credentials if access must require an open window.
 
@@ -184,5 +225,5 @@ ANSIBLE_SSH_ARGS=-C ansible -i inventory lab-web -m ping
 | A key already exists on the device | Answer `n` and [recover the handles](#recover-the-handles). |
 | SSH cannot resolve the development alias | Check `ssh -G dev` for the expected hostname and user. Omit the host from `access status` for an offline check. |
 | Login still asks for a touch | Check `access status` and `ssh -G dev`. Confirm the account trusts the matching `access-login` signer. |
-| A tier reports open but SSH rejects it | Run `ssh -v lab-web hostname` on the machine starting the connection. Check the target's principal, CA fingerprint, and clock. Check that [CASignatureAlgorithms](https://man.openbsd.org/sshd_config.5#CASignatureAlgorithms) allows `sk-ssh-ed25519@openssh.com`. |
+| A tier reports open but SSH rejects it | Run `ssh -v lab-web hostname` on the machine starting the connection. Check the target's principal, CA fingerprint and clock. Check that `PubkeyAcceptedAlgorithms` allows the temporary certificate and [CASignatureAlgorithms](https://man.openbsd.org/sshd_config.5#CASignatureAlgorithms) permits the signer's key type. |
 | A remote grant disappears or fails | Run `systemctl --user status ssh-cert-lab.service` or `systemctl --user status ssh-cert-prod.service` on the development host. Check the user manager and runtime directory. |

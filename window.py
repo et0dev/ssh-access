@@ -1,6 +1,5 @@
 """Linux side of access. Sent over SSH, executed as the development account."""
 
-import fcntl
 import os
 import secrets
 import shutil
@@ -10,10 +9,40 @@ import tempfile
 import time
 from contextlib import contextmanager
 from pathlib import Path
+from typing import NamedTuple
+
+
+class KeyType(NamedTuple):
+    keygen: tuple[str, ...]
+    public: str
+    certificate: str
+
+
+# This file also runs by itself on the development host. Keep one allowlist
+# for generation, the grant protocol and certificate-only SSH configuration.
+KEY_TYPES = {
+    "ed25519": KeyType(("ed25519",), "ssh-ed25519", "ssh-ed25519-cert-v01@openssh.com"),
+    "p384": KeyType(
+        ("ecdsa", "-b", "384"), "ecdsa-sha2-nistp384", "ecdsa-sha2-nistp384-cert-v01@openssh.com"
+    ),
+    "mldsa44-ed25519": KeyType(
+        ("mldsa44-ed25519",), "ssh-mldsa44-ed25519", "ssh-mldsa44-ed25519-cert"
+    ),
+    "mldsa87-p384": KeyType(("mldsa87-p384",), "ssh-mldsa87-p384", "ssh-mldsa87-p384-cert"),
+}
+
+
+def generate(key, key_type):
+    subprocess.run(
+        ["ssh-keygen", "-q", "-t", *key_type.keygen, "-N", "", "-C", "", "-f", key],
+        check=True,
+    )
 
 
 @contextmanager
 def locked(path):
+    import fcntl  # Only the Linux grant helper needs this module.
+
     # Keep the lock outside RuntimeDirectory, which disappears on close.
     with path.with_suffix(".lock").open("a+") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
@@ -106,7 +135,7 @@ def activate(path, expires, private, cert):
         raise
 
 
-def grant(path, expires):
+def grant(path, expires, key_type):
     for tool in ("systemd-run", "/usr/bin/nc", "/usr/bin/ssh-agent", "ssh-add"):
         if not shutil.which(tool):
             raise RuntimeError(f"missing {tool} on the development host")
@@ -126,15 +155,13 @@ def grant(path, expires):
         lock.write(request)
     with tempfile.TemporaryDirectory(dir=path.parent) as folder:
         key = Path(folder) / "key"
-        subprocess.run(
-            ["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-C", "", "-f", key], check=True
-        )
+        generate(key, key_type)
         private = key.read_bytes()
         public = key.with_suffix(".pub").read_bytes()
     print(public.decode("ascii").strip(), flush=True)
     cert = sys.stdin.buffer.readline(16384)
-    if not cert.startswith(b"ssh-ed25519-cert-v01@openssh.com ") or not cert.endswith(b"\n"):
-        raise ValueError("no signed certificate received")
+    if not cert.startswith(key_type.certificate.encode() + b" ") or not cert.endswith(b"\n"):
+        raise ValueError(f"expected a signed {key_type.certificate} certificate")
     with locked(path) as lock:
         if lock.read() != request:
             raise RuntimeError("grant superseded by a close or another grant")
@@ -151,7 +178,7 @@ def main():
     for tier in tiers:
         path = runtime / f"ssh-cert-{tier}"
         if operation == "grant":
-            grant(path, int(args[1]))
+            grant(path, int(args[1]), KEY_TYPES[args[2]])
         else:
             with locked(path) as lock:
                 if operation == "close":
